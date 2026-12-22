@@ -19,13 +19,16 @@ import subprocess
 import sys
 import time
 from array import array
-from importlib import metadata
 from operator import mul
 
 FAKE = False            # True does the same as --fake, for a test inside a notebook cell
 RUN_OPTIONAL = True     # run qwen3-8b last; it is reported separately and never enters the averages
 MODEL_LIMIT_MIN = 90    # stop a model that is still running after this many minutes, and go on
 PINS = {"vllm": "0.9.2", "transformers": "4.53.2"}
+VENV = "/tmp/persona_venv"          # vLLM 0.9.2 needs Python 3.12; Kaggle now has 3.13, so it gets its own environment
+PACKAGES_UNTIL = "2025-08-01"       # every other package as it was when this vLLM came out
+CHILD_ENV = {"VLLM_USE_V1": "0", "VLLM_WORKER_MULTIPROC_METHOD": "spawn", "VLLM_NO_USAGE_STATS": "1",
+             "TOKENIZERS_PARALLELISM": "false"}   # the V0 engine, as in the earlier runs on T4
 HF_CACHE = "/tmp/persona_hf_cache"   # own download folder, emptied after each model so the disk does not fill up
 
 # In run order: the most important models first.
@@ -450,19 +453,29 @@ def save_script(out):
 
 
 def install(out):
-    def version(package):
-        try:
-            return metadata.version(package)
-        except metadata.PackageNotFoundError:
-            return None
-    if all(version(p) == v for p, v in PINS.items()):
-        return
-    say(out, "Installing " + " ".join(f"{p}=={v}" for p, v in PINS.items()) + " (takes a few minutes)")
-    r = subprocess.run([sys.executable, "-m", "pip", "install", "-q", *(f"{p}=={v}" for p, v in PINS.items())],
-                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    if r.returncode:
-        print(r.stdout[-3000:])
-        raise RuntimeError("pip install failed (is the notebook's internet on?)")
+    """Build a Python 3.12 environment with vLLM and return its python. Reused if it already works."""
+    python = os.path.join(VENV, "bin", "python")
+    check = [python, "-c", "import torch, transformers, vllm; from vllm import LLM, SamplingParams"]
+    if os.path.exists(python) and subprocess.run(check, capture_output=True).returncode == 0:
+        return python
+    uv = [sys.executable, "-m", "uv"]
+    pins = [f"{p}=={v}" for p, v in PINS.items()]
+    for dated in (["--exclude-newer", PACKAGES_UNTIL], []):
+        say(out, "Building the vLLM environment: " + " ".join(pins + dated) + " (takes a few minutes)")
+        shutil.rmtree(VENV, ignore_errors=True)
+        steps = [[sys.executable, "-m", "pip", "install", "-q", "uv"],
+                 [*uv, "venv", "--python", "3.12", VENV],
+                 [*uv, "pip", "install", "--python", python, *dated, *pins],
+                 check]
+        for step in steps:
+            r = subprocess.run(step, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=3600)
+            if r.returncode:
+                say(out, "failed: " + " ".join(step)[:200])
+                print(r.stdout[-3000:], flush=True)
+                break
+        else:
+            return python
+    raise RuntimeError("The vLLM environment could not be built (is the notebook's internet on?). Send the log.")
 
 
 def end_of_log(path):
@@ -488,11 +501,11 @@ def wait_for_free_gpus():
         time.sleep(3)
 
 
-def run_child(out, script, model, fake, eager, log_path):
+def run_child(out, script, model, fake, eager, log_path, python):
     """Run one model in its own process. Returns 'exit code N' or 'time limit'."""
-    command = [sys.executable, script, "--model", model["name"]]
+    command = [python, script, "--model", model["name"]]
     command += ["--fake"] * fake + ["--eager"] * eager
-    env = dict(os.environ, HF_HUB_CACHE=HF_CACHE, TOKENIZERS_PARALLELISM="false")
+    env = dict(os.environ, HF_HUB_CACHE=HF_CACHE, **CHILD_ENV)
     env.pop("MPLBACKEND", None)   # the notebook's plotting setting does not work outside the notebook
     start = time.time()
     with open(log_path, "w", encoding="utf-8") as log:
@@ -517,7 +530,7 @@ def run_child(out, script, model, fake, eager, log_path):
             child.wait()
 
 
-def run_all(out, script, fake):
+def run_all(out, script, fake, python):
     for model in MODELS:
         if model["optional"] and not RUN_OPTIONAL:
             continue
@@ -533,7 +546,7 @@ def run_all(out, script, fake):
         start = time.time()
         for attempt, eager in ((1, False), (2, True)):   # the second try uses enforce_eager=True
             log_path = os.path.join(out, "logs", f"{name}_try{attempt}.log")
-            status = run_child(out, script, model, fake, eager, log_path)
+            status = run_child(out, script, model, fake, eager, log_path, python)
             if is_complete(path, model, fake):
                 break
             say(out, f"{name}: try {attempt} failed ({status}). From logs/{name}_try{attempt}.log:")
@@ -803,8 +816,8 @@ def main():
         gpus = nvidia_smi("-L").count("GPU ")
         if gpus < 2:
             raise RuntimeError(f"Found {gpus} GPU(s), this needs 2. Choose 'GPU T4 x2' as the accelerator.")
-        install(out)
-    run_all(out, script, fake)
+    python = sys.executable if fake else install(out)
+    run_all(out, script, fake, python)
 
     say(out, f"Analysing ({RESAMPLES} resamples, about 10 seconds)")
     summary, text = summarise(out, fake)
